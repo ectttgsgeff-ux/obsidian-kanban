@@ -11,23 +11,37 @@ import { EditState, EditingState, Item, isEditing } from '../types';
 
 interface ItemFormProps {
   addItems: (items: Item[]) => void;
+  onItemCreated?: (title: string) => void;
   editState: EditState;
   setEditState: Dispatch<StateUpdater<EditState>>;
   hideButton?: boolean;
 }
 
-export function ItemForm({ addItems, editState, setEditState, hideButton }: ItemFormProps) {
+export function ItemForm({
+  addItems,
+  onItemCreated,
+  editState,
+  setEditState,
+  hideButton,
+}: ItemFormProps) {
   const { stateManager } = useContext(KanbanContext);
   const editorRef = useRef<EditorView>();
 
   const clear = () => setEditState(EditingState.cancel);
+
   const clickOutsideRef = useOnclickOutside(clear, {
     ignoreClass: [c('ignore-click-outside'), 'mobile-toolbar', 'suggestion-container'],
   });
 
   const createItem = (title: string) => {
     addItems([stateManager.getNewItem(title, ' ')]);
+
+    if (title.trim().length > 0) {
+      onItemCreated?.(title);
+    }
+
     const cm = editorRef.current;
+
     if (cm) {
       cm.dispatch({
         changes: {

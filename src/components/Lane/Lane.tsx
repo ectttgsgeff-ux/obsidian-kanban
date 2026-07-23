@@ -12,6 +12,7 @@ import { ScrollContainer } from 'src/dnd/components/ScrollContainer';
 import { SortPlaceholder } from 'src/dnd/components/SortPlaceholder';
 import { Sortable, StaticSortable } from 'src/dnd/components/Sortable';
 import { useDragHandle } from 'src/dnd/managers/DragManager';
+import { createShadowNote } from 'src/helpers/createShadowNote';
 import { frontmatterKey } from 'src/parsers/common';
 import { getTaskStatusDone } from 'src/parsers/helpers/inlineMetadata';
 
@@ -117,6 +118,13 @@ function DraggableLaneRaw({
     [boardModifiers, path, lane, shouldPrepend]
   );
 
+  const onItemCreated = useCallback(
+    (title: string) => {
+      void createShadowNote(stateManager.app, lane.data.title, title);
+    },
+    [stateManager, lane.data.title]
+  );
+
   const DroppableComponent = isStatic ? StaticDroppable : Droppable;
   const SortableComponent = isStatic ? StaticSortable : Sortable;
   const CollapsedDropArea = !isCollapsed || isStatic ? Fragment : Droppable;
@@ -169,6 +177,7 @@ function DraggableLaneRaw({
             {!search?.query && !isCollapsed && shouldPrepend && (
               <ItemForm
                 addItems={addItems}
+                onItemCreated={onItemCreated}
                 hideButton={isCompactPrepend}
                 editState={editState}
                 setEditState={setEditState}
@@ -207,7 +216,12 @@ function DraggableLaneRaw({
             )}
 
             {!search?.query && !isCollapsed && !shouldPrepend && (
-              <ItemForm addItems={addItems} editState={editState} setEditState={setEditState} />
+              <ItemForm
+                addItems={addItems}
+                onItemCreated={onItemCreated}
+                editState={editState}
+                setEditState={setEditState}
+              />
             )}
           </CollapsedDropArea>
         </div>
