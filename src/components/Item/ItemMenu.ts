@@ -1,5 +1,5 @@
 import update from 'immutability-helper';
-import { Menu, Platform, TFile, TFolder } from 'obsidian';
+import { Menu, Notice, Platform, TFile, TFolder } from 'obsidian';
 import { Dispatch, StateUpdater, useCallback } from 'preact/hooks';
 import { StateManager } from 'src/StateManager';
 import { Path } from 'src/dnd/types';
@@ -16,6 +16,8 @@ import {
   constructTimePicker,
 } from './helpers';
 
+const KANBAN_FOLDER_ROOT = 'Kanban_folder';
+
 const illegalCharsRegEx = /[\\/:"*?<>|]+/g;
 const embedRegEx = /!?\[\[([^\]]*)\.[^\]]+\]\]/g;
 const wikilinkRegEx = /!?\[\[([^\]]*)\]\]/g;
@@ -23,12 +25,108 @@ const mdLinkRegEx = /!?\[([^\]]*)\]\([^)]*\)/g;
 const tagRegEx = /#([^\u2000-\u206F\u2E00-\u2E7F'!"#$%&()*+,.:;<=>?@^`{|}~[\]\\\s\n\r]+)/g;
 const condenceWhiteSpaceRE = /\s+/g;
 
+/**
+ * Matches only a normal wikilink at the beginning of the card.
+ *
+ * Accepted:
+ * [[File.md]]
+ * [[File.md|Visible title]]
+ * [[File.md#Heading]]
+ *
+ * Rejected:
+ * Text before [[File.md]]
+ * ![[Embedded file.md]]
+ * Plain text cards
+ */
+const leadingWikilinkRegEx = /^\s*\[\[([^\]]+)\]\]/;
+
 interface UseItemMenuParams {
   setEditState: Dispatch<StateUpdater<EditState>>;
   item: Item;
   path: Path;
   boardModifiers: BoardModifiers;
   stateManager: StateManager;
+}
+
+/**
+ * Resolves the Markdown file opened by the leading wikilink on a card.
+ *
+ * The file is eligible only when:
+ * - the card starts with a normal wikilink;
+ * - the link resolves to an existing Markdown TFile;
+ * - the resolved file is inside Kanban_folder/;
+ * - filename-only links have exactly one matching Markdown file in the vault.
+ */
+function resolveLinkedCardFile(item: Item, stateManager: StateManager): TFile | null {
+  const firstLine = item.data.titleRaw.split(/\r?\n/, 1)[0];
+  const linkMatch = firstLine.match(leadingWikilinkRegEx);
+
+  if (!linkMatch) {
+    return null;
+  }
+
+  /*
+   * Remove an optional display alias:
+   *
+   * [[File.md|Visible title]]
+   *             ↓
+   * File.md
+   */
+  const linkTarget = linkMatch[1].split('|', 1)[0].trim();
+
+  /*
+   * Remove an optional heading or block subpath:
+   *
+   * [[File.md#Heading]]
+   *            ↓
+   * File.md
+   */
+  const linkPath = linkTarget.split('#', 1)[0].trim();
+
+  if (!linkPath) {
+    return null;
+  }
+
+  const targetFile = stateManager.app.metadataCache.getFirstLinkpathDest(
+    linkPath,
+    stateManager.file.path
+  );
+
+  if (!(targetFile instanceof TFile)) {
+    return null;
+  }
+
+  if (targetFile.extension.toLowerCase() !== 'md') {
+    return null;
+  }
+
+  if (!targetFile.path.startsWith(`${KANBAN_FOLDER_ROOT}/`)) {
+    return null;
+  }
+
+  /*
+   * A filename-only link such as [[Test.md]] may become ambiguous if
+   * another Test.md is later created elsewhere in the vault.
+   *
+   * Require exactly one filename candidate before offering a
+   * destructive action.
+   *
+   * Links containing a path are already explicitly qualified, so this
+   * filename uniqueness check is not needed for them.
+   */
+  if (!linkPath.includes('/')) {
+    const targetName = targetFile.name.toLowerCase();
+
+    const sameNameCandidates = stateManager.app.vault
+      .getMarkdownFiles()
+      .filter((file) => file.name.toLowerCase() === targetName);
+
+    if (sameNameCandidates.length !== 1) {
+      return null;
+    }
+  }
+
+  return targetFile;
 }
 
 export function useItemMenu({
@@ -43,6 +141,14 @@ export function useItemMenu({
       const coordinates = { x: e.clientX, y: e.clientY };
       const hasDate = !!item.data.metadata.date;
       const hasTime = !!item.data.metadata.time;
+
+      /*
+       * Resolve once while constructing the menu.
+       *
+       * If the card does not have one safe and unambiguous linked file,
+       * the "Delete card file" option is not displayed.
+       */
+      const linkedCardFile = resolveLinkedCardFile(item, stateManager);
 
       const menu = new Menu().addItem((i) => {
         i.setIcon('lucide-edit')
@@ -179,7 +285,67 @@ export function useItemMenu({
           i.setIcon('lucide-archive')
             .setTitle(t('Archive card'))
             .onClick(() => boardModifiers.archiveItem(path));
-        })
+        });
+
+      /*
+       * This action is intentionally separate from "Delete card".
+       *
+       * It deletes only the linked Markdown file. The Kanban card
+       * remains on the board as an unresolved link.
+       */
+      if (linkedCardFile) {
+        menu.addItem((i) => {
+          i.setIcon('lucide-trash-2')
+            .setTitle('Delete card and file')
+            .onClick(async () => {
+              try {
+                /*
+                * Resolve the target again before starting the destructive
+                * operation. This protects against a rename, move, deletion,
+                * or new filename ambiguity while the menu was open.
+                */
+                const currentFile = resolveLinkedCardFile(item, stateManager);
+
+                if (!currentFile || currentFile.path !== linkedCardFile.path) {
+                  new Notice(
+                    'Deletion canceled because the linked card file changed or is no longer unambiguous.'
+                  );
+                  return;
+                }
+
+                const fileManager = stateManager.app.fileManager as any;
+
+                /*
+                * In the running Obsidian version, promptForDeletion performs
+                * the complete native File Explorer deletion workflow:
+                * confirmation followed by deletion using the configured
+                * trash behavior.
+                */
+                const deleted = await fileManager.promptForDeletion(currentFile);
+
+                if (!deleted) {
+                  return;
+                }
+
+                /*
+                * The file was successfully deleted through Obsidian.
+                * Now remove the corresponding Kanban card using Kanban's
+                * existing deletion operation.
+                */
+                boardModifiers.deleteEntity(path);
+              } catch (error) {
+                console.warn(
+                  '[Kanban shadow test] Could not delete the card and linked file.',
+                  error
+                );
+
+                new Notice('The card and its linked file could not both be deleted.');
+              }
+            });
+        });
+      }
+
+      menu
         .addItem((i) => {
           i.setIcon('lucide-trash-2')
             .setTitle(t('Delete card'))
@@ -267,7 +433,9 @@ export function useItemMenu({
 
       const addMoveToOptions = (menu: Menu) => {
         const lanes = stateManager.state.children;
+
         if (lanes.length <= 1) return;
+
         for (let i = 0, len = lanes.length; i < len; i++) {
           menu.addItem((item) =>
             item
@@ -276,6 +444,7 @@ export function useItemMenu({
               .setTitle(lanes[i].data.title)
               .onClick(() => {
                 if (path[0] === i) return;
+
                 stateManager.setState((boardData) => {
                   return moveEntity(boardData, path, [i, 0]);
                 });
